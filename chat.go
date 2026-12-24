@@ -32,17 +32,19 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, erro
 
 func (c *Client) chatOnce(ctx context.Context, req ChatRequest, model string) (*ChatResponse, error) {
 	payload := struct {
-		Model          string          `json:"model"`
-		Messages       []Message       `json:"messages"`
-		Temperature    *float64        `json:"temperature,omitempty"`
-		MaxTokens      *int            `json:"max_tokens,omitempty"`
-		ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+		Model          string           `json:"model"`
+		Messages       []Message        `json:"messages"`
+		Temperature    *float64         `json:"temperature,omitempty"`
+		MaxTokens      *int             `json:"max_tokens,omitempty"`
+		ResponseFormat *ResponseFormat  `json:"response_format,omitempty"`
+		Reasoning      *ReasoningConfig `json:"reasoning,omitempty"`
 	}{
 		Model:          model,
 		Messages:       req.Messages,
 		Temperature:    req.Temperature,
 		MaxTokens:      req.MaxTokens,
 		ResponseFormat: req.ResponseFormat,
+		Reasoning:      req.Reasoning,
 	}
 
 	var out ChatResponse

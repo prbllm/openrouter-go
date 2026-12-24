@@ -1,6 +1,7 @@
 package openrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -285,6 +286,79 @@ func TestStopOnUnauthorized(t *testing.T) {
 	}
 }
 
+func TestReasoningOmittedWhenNil(t *testing.T) {
+	raw, _ := json.Marshal(ChatRequest{
+		Model:    "m1",
+		Messages: []Message{TextMessage("user", "hi")},
+	})
+	if bytes.Contains(raw, []byte(`"reasoning"`)) {
+		t.Fatalf("nil Reasoning must be omitted: %s", raw)
+	}
+
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_ = json.NewEncoder(w).Encode(ChatResponse{
+			Choices: []Choice{{Message: Message{Content: "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := New("sk-test", WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Chat(context.Background(), ChatRequest{
+		Model:    "m1",
+		Messages: []Message{TextMessage("user", "hi")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(got, []byte(`"reasoning"`)) {
+		t.Fatalf("request body must omit reasoning when nil: %s", got)
+	}
+}
+
+func TestDisableReasoningSerialized(t *testing.T) {
+	raw, err := json.Marshal(ChatRequest{
+		Model:     "m1",
+		Messages:  []Message{TextMessage("user", "hi")},
+		Reasoning: DisableReasoning(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"reasoning":{"enabled":false}`)) {
+		t.Fatalf("DisableReasoning marshal = %s", raw)
+	}
+
+	var got []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		_ = json.NewEncoder(w).Encode(ChatResponse{
+			Choices: []Choice{{Message: Message{Content: "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := New("sk-test", WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Chat(context.Background(), ChatRequest{
+		Model:     "m1",
+		Messages:  []Message{TextMessage("user", "hi")},
+		Reasoning: DisableReasoning(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(got, []byte(`"reasoning":{"enabled":false}`)) {
+		t.Fatalf("request body = %s, want reasoning.enabled=false", got)
+	}
+}
+
 func TestChatJSONPlainAndFenced(t *testing.T) {
 	type out struct {
 		Name string `json:"name"`
@@ -333,6 +407,115 @@ func TestChatJSONPlainAndFenced(t *testing.T) {
 				t.Fatalf("response_format = %#v", gotRF)
 			}
 		})
+	}
+}
+
+func TestChatJSONRetriesWithoutSchemaOn400(t *testing.T) {
+	type out struct {
+		Name string `json:"name"`
+	}
+	var calls atomic.Int32
+	var sawSchema, sawNoFormat atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rf, _ := body["response_format"].(map[string]any)
+		if rf != nil && rf["type"] == "json_schema" {
+			sawSchema.Store(true)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"response_format json_schema is not supported","code":400}}`)
+			return
+		}
+		if rf == nil {
+			sawNoFormat.Store(true)
+		}
+		_ = json.NewEncoder(w).Encode(ChatResponse{
+			Choices: []Choice{{Message: Message{Content: "```json\n{\"name\":\"fenced\"}\n```"}}},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := New("sk-test", WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resp, err := ChatJSON[out](context.Background(), c, ChatRequest{
+		Model:    "plain-model",
+		Messages: []Message{TextMessage("user", "json")},
+		ResponseFormat: &ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &JSONSchema{
+				Name:   "out",
+				Schema: json.RawMessage(`{"type":"object"}`),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "fenced" || resp == nil {
+		t.Fatalf("got=%#v resp=%v", got, resp)
+	}
+	if !sawSchema.Load() || !sawNoFormat.Load() {
+		t.Fatalf("schema=%v noFormat=%v calls=%d", sawSchema.Load(), sawNoFormat.Load(), calls.Load())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2 (schema then retry without format)", calls.Load())
+	}
+}
+
+func TestChatJSONFallbackOnJSONSchema400(t *testing.T) {
+	type out struct {
+		OK bool `json:"ok"`
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body struct {
+			Model          string         `json:"model"`
+			ResponseFormat map[string]any `json:"response_format"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "schema-model" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"json_schema unsupported","code":400}}`)
+			return
+		}
+		if body.Model != "json-model" {
+			t.Errorf("call %d model = %q", n, body.Model)
+		}
+		_ = json.NewEncoder(w).Encode(ChatResponse{
+			Model:   body.Model,
+			Choices: []Choice{{Message: Message{Content: "```json\n{\"ok\":true}\n```"}}},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := New("sk-test", WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, resp, err := ChatJSON[out](context.Background(), c, ChatRequest{
+		Models:   []string{"schema-model", "json-model"},
+		Messages: []Message{TextMessage("user", "json")},
+		ResponseFormat: &ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &JSONSchema{
+				Name:   "out",
+				Schema: json.RawMessage(`{"type":"object"}`),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.OK || resp.Model != "json-model" {
+		t.Fatalf("got=%#v resp.Model=%q", got, resp.Model)
+	}
+	// schema-model: json_schema, then retry without format; then json-model.
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
 	}
 }
 
