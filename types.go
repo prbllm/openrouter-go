@@ -7,12 +7,27 @@ import (
 
 // ChatRequest is a chat completions request.
 type ChatRequest struct {
-	Model          string          `json:"model,omitempty"`
-	Models         []string        `json:"-"` // tried in order by the client; not sent as-is
-	Messages       []Message       `json:"messages"`
-	Temperature    *float64        `json:"temperature,omitempty"`
-	MaxTokens      *int            `json:"max_tokens,omitempty"`
-	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Models         []string         `json:"-"` // tried in order by the client; not sent as-is
+	Messages       []Message        `json:"messages"`
+	Temperature    *float64         `json:"temperature,omitempty"`
+	MaxTokens      *int             `json:"max_tokens,omitempty"`
+	ResponseFormat *ResponseFormat  `json:"response_format,omitempty"`
+	Reasoning      *ReasoningConfig `json:"reasoning,omitempty"`
+}
+
+// ReasoningConfig controls reasoning tokens on models that support them.
+type ReasoningConfig struct {
+	Enabled   *bool  `json:"enabled,omitempty"`
+	Effort    string `json:"effort,omitempty"` // "none", "minimal", "low", "medium", "high", ...
+	MaxTokens int    `json:"max_tokens,omitempty"`
+	Exclude   *bool  `json:"exclude,omitempty"`
+}
+
+// DisableReasoning returns a config that turns reasoning off.
+func DisableReasoning() *ReasoningConfig {
+	f := false
+	return &ReasoningConfig{Enabled: &f}
 }
 
 // ResponseFormat asks the model for structured output.

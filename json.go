@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
 // ChatJSON runs a chat completion and unmarshals the first choice's text into T.
-// If ResponseFormat is unset, it requests json_object. Accidental markdown fences
-// around the JSON are stripped. Empty or invalid JSON from a model falls through
-// to the next model in the fallback list.
+// If ResponseFormat is unset, it requests json_object. If a model returns HTTP 400
+// for the requested format, ChatJSON retries that model without response_format
+// and then the next model. Accidental markdown fences around the JSON are stripped.
+// Empty or invalid JSON from a model falls through to the next model.
 func ChatJSON[T any](ctx context.Context, c *Client, req ChatRequest) (T, *ChatResponse, error) {
 	var zero T
 
@@ -27,13 +29,13 @@ func ChatJSON[T any](ctx context.Context, c *Client, req ChatRequest) (T, *ChatR
 	var lastErr error
 	var lastResp *ChatResponse
 	for i, model := range models {
-		resp, err := c.chatOnce(ctx, req, model)
+		resp, err := chatJSONOnce(ctx, c, req, model)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
 				return zero, nil, ctx.Err()
 			}
-			if !isRetryableErr(err) || i == len(models)-1 {
+			if !isChatJSONFallbackErr(err) || i == len(models)-1 {
 				return zero, nil, err
 			}
 			continue
@@ -61,6 +63,30 @@ func ChatJSON[T any](ctx context.Context, c *Client, req ChatRequest) (T, *ChatR
 		return out, resp, nil
 	}
 	return zero, lastResp, lastErr
+}
+
+// chatJSONOnce tries the model with req, then retries without response_format
+// if the model rejects it with HTTP 400 (typical for unsupported json_schema).
+func chatJSONOnce(ctx context.Context, c *Client, req ChatRequest, model string) (*ChatResponse, error) {
+	resp, err := c.chatOnce(ctx, req, model)
+	if err == nil || req.ResponseFormat == nil || !isBadRequest(err) {
+		return resp, err
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	retry := req
+	retry.ResponseFormat = nil
+	return c.chatOnce(ctx, retry, model)
+}
+
+func isChatJSONFallbackErr(err error) bool {
+	return isRetryableErr(err) || isBadRequest(err)
+}
+
+func isBadRequest(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusBadRequest
 }
 
 func stripJSONFences(s string) string {
